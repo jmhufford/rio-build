@@ -1,0 +1,332 @@
+include:
+  - project: shieldai/platform/dev/fabricator
+    file:
+      - ci/anchors.yml
+    ref: 1.5.3
+
+stages:
+  - check
+  - build
+  - deploy
+
+variables:
+  NIX_IMAGE_VERSION: master.2026-04-25.4109c67d4575
+  NIX_IMAGE: ${ARTIFACTORY_COM_HOST}/devex-docker/base-images/nixos/nix:${NIX_IMAGE_VERSION}
+  ARTIFACTORY_DOCKER_REPO: devex-docker/rio-build
+  NIX_PUBLISH_ALL: "true"
+
+.build_job_timeouts:
+  timeout: 8h
+  variables:
+    RUNNER_SCRIPT_TIMEOUT: 460m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 20m
+
+build_test_check_rio_checks:
+  stage: check
+  image: ${NIX_IMAGE}
+  tags:
+    - x86-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  script:
+    - nix build -L .#ci.checks
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+build_test_check_rio_fuzz:
+  stage: check
+  image: ${NIX_IMAGE}
+  tags:
+    - x86-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  script:
+    - nix build -L .#ci.fuzz
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+build_ami_x86:
+  stage: build
+  image: ${NIX_IMAGE}
+  tags:
+    - x86-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  needs:
+    - build_test_check_rio_checks
+  script:
+    - nix build -L .#packages.x86_64-linux.ami
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+build_ami_arm:
+  stage: build
+  image: ${NIX_IMAGE}
+  tags:
+    - arm-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  needs:
+    - build_test_check_rio_checks
+  script:
+    - nix build -L .#packages.aarch64-linux.ami
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+pages:
+  stage: deploy
+  image: ${NIX_IMAGE}
+  tags:
+    - x86-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  needs:
+    - build_test_check_rio_checks
+  script:
+    - nix build -L .#docs
+    - rm -rf public
+    - mkdir -p public
+    - cp -rL result/. public/
+  artifacts:
+    paths:
+      - public
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+build_images_x86:
+  stage: build
+  image: ${NIX_IMAGE}
+  tags:
+    - x86-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  needs:
+    - build_test_check_rio_checks
+  script:
+    - nix build .#packages.x86_64-linux.dockerImages
+    - rm -rf artifacts
+    - mkdir -p artifacts/images/x86
+    - cp -rL result/. artifacts/images/x86/
+  artifacts:
+    paths:
+      - artifacts/images/x86
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+build_images_arm:
+  stage: build
+  image: ${NIX_IMAGE}
+  tags:
+    - arm-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  needs:
+    - build_test_check_rio_checks
+  script:
+    - nix build .#packages.aarch64-linux.dockerImages
+    - rm -rf artifacts
+    - mkdir -p artifacts/images/arm
+    - cp -rL result/. artifacts/images/arm/
+  artifacts:
+    paths:
+      - artifacts/images/arm
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+upload_images:
+  stage: deploy
+  image: ${NIX_IMAGE}
+  tags:
+    - x86-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  needs:
+    - build_images_x86
+    - build_images_arm
+  script:
+    - |
+      set -euo pipefail
+
+      : "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED is required}"
+      : "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED is required}"
+      : "${ARTIFACTORY_DOCKER_REPO:?ARTIFACTORY_DOCKER_REPO is required}"
+
+      repo="${ARTIFACTORY_COM_HOST}/${ARTIFACTORY_DOCKER_REPO}"
+      tag="${CI_COMMIT_SHA}"
+      tmpdir="$(mktemp -d)"
+      auth_dir="$tmpdir/artifactory-auth"
+      auth_file="$auth_dir/auth.json"
+      policy_file="$tmpdir/skopeo-policy.json"
+
+      nix profile add nixpkgs#skopeo nixpkgs#crane
+
+      mkdir -p "$auth_dir"
+      auth="$(printf '%s' "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED}:${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED}" | base64 | tr -d '\n')"
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' \
+        "${ARTIFACTORY_COM_HOST}" \
+        "${auth}" \
+        >"$auth_file"
+      cp "$auth_file" "$auth_dir/config.json"
+
+      printf '{"default":[{"type":"insecureAcceptAnything"}]}\n' >"$policy_file"
+
+      crane auth login "${ARTIFACTORY_COM_HOST}" \
+        -u "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED}" \
+        -p "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED}"
+
+      push_arch() {
+        arch="$1"
+        dir="$2"
+        for src in "$dir"/*.tar.zst; do
+          [ -e "$src" ] || continue
+          base="${src##*/}"
+          name="${base%.tar.zst}"
+          skopeo copy \
+            --policy "$policy_file" \
+            --authfile "$auth_file" \
+            --retry-times 3 \
+            --dest-compress-format zstd \
+            --dest-compress-level 6 \
+            -f oci \
+            "docker-archive:$src" \
+            "docker://$repo/rio-$name:$tag-$arch"
+        done
+      }
+
+      push_arch amd64 artifacts/images/x86
+      push_arch arm64 artifacts/images/arm
+
+      names=()
+      for src in artifacts/images/x86/*.tar.zst; do
+        [ -e "$src" ] || continue
+        base="${src##*/}"
+        names+=("${base%.tar.zst}")
+      done
+
+      for name in "${names[@]}"; do
+        unified_image="$repo/rio-$name:$tag"
+        amd64_image="$repo/rio-$name:$tag-amd64"
+        arm64_image="$repo/rio-$name:$tag-arm64"
+
+        if crane digest "$unified_image" >/dev/null 2>&1; then
+          echo "Unified image already exists in Artifactory: $unified_image"
+          continue
+        fi
+
+        crane index append \
+          -m "$amd64_image" \
+          -m "$arm64_image" \
+          -t "$unified_image"
+      done
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
+# .publish_image:
+#   stage: build
+#   image: ${NIX_IMAGE}
+#   extends:
+#     - .nix_build_setup
+#     - .fabricator_ci
+#   needs:
+#     - job: build_and_test_fabricator
+#   before_script:
+#     - !reference [.nix_build_setup, before_script]
+#     - |
+#       set -euo pipefail
+#
+#       : "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED is required}"
+#       : "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED is required}"
+#
+#       mkdir -p /etc/nix/skopeo
+#       skopeo_auth="$(printf '%s' "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED}:${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED}" | base64 | tr -d '\n')"
+#       printf '{"auths":{"%s":{"auth":"%s"}}}\n' \
+#         "${ARTIFACTORY_COM_HOST}" \
+#         "${skopeo_auth}" \
+#         >/etc/nix/skopeo/auth.json
+#       if getent group nixbld >/dev/null 2>&1; then
+#         chgrp nixbld /etc/nix/skopeo/auth.json || true
+#       fi
+#       chmod 644 /etc/nix/skopeo/auth.json
+#
+#       export NIX_CONFIG="$(printf '%s\nextra-sandbox-paths = /nix/sai/ccache /nix/sai/gocache /etc/group=/nix/sai/group /nix/sai/netrc /etc/ssl/certs/ca-bundle-with-shieldai.crt /etc/skopeo/auth.json=/etc/nix/skopeo/auth.json\n' "${NIX_CONFIG:-}")"
+#   script:
+#     - |
+#       set -euo pipefail
+#
+#       : "${DESTINATION_IMAGE:?DESTINATION_IMAGE is required}"
+#
+#       REMOTE_IMAGE="${DESTINATION_IMAGE#docker://}"
+#
+#       nix profile add nixpkgs#crane
+#
+#       crane auth login "${ARTIFACTORY_COM_HOST}" \
+#         -u "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED}" \
+#         -p "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED}"
+#
+#       if crane digest "${REMOTE_IMAGE}" >/dev/null 2>&1; then
+#         echo "Image already exists in Artifactory: ${REMOTE_IMAGE}"
+#         exit 0
+#       fi
+#
+#   after_script:
+#     - !reference [.publish_to_nix_bin_cache, script]
+#
+# publish_image_amd64:
+#   extends:
+#     - .publish_image
+#   variables:
+#     KUBERNETES_NODE_SELECTOR_ARCH: "kubernetes.io/arch=amd64"
+#     DESTINATION_IMAGE: "docker://${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-amd64"
+#
+# publish_image_arm64:
+#   extends:
+#     - .publish_image
+#   variables:
+#     KUBERNETES_NODE_SELECTOR_ARCH: "kubernetes.io/arch=arm64"
+#     DESTINATION_IMAGE: "docker://${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-arm64"
+#
+# publish_image_manifest:
+#   stage: deploy
+#   image: ${NIX_IMAGE}
+#   extends:
+#     - .nix_build_setup
+#     - .fabricator_ci
+#   needs:
+#     - publish_image_amd64
+#     - publish_image_arm64
+#   script:
+#     - |
+#       set -euo pipefail
+#
+#       : "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED is required}"
+#       : "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED is required}"
+#
+#       AMD64_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-amd64"
+#       ARM64_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-arm64"
+#       UNIFIED_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}"
+#
+#       nix profile add nixpkgs#crane
+#
+#       crane auth login "${ARTIFACTORY_COM_HOST}" \
+#         -u "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED}" \
+#         -p "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED}"
+#
+#       if crane digest "${UNIFIED_IMAGE}" >/dev/null 2>&1; then
+#         echo "Unified image already exists in Artifactory: ${UNIFIED_IMAGE}"
+#         exit 0
+#       fi
+#
+#       crane index append \
+#         -m "${AMD64_IMAGE}" \
+#         -m "${ARM64_IMAGE}" \
+#         -t "${UNIFIED_IMAGE}"
