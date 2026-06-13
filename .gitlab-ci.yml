@@ -162,7 +162,7 @@ upload_images:
       : "${ARTIFACTORY_DOCKER_REPO:?ARTIFACTORY_DOCKER_REPO is required}"
 
       repo="${ARTIFACTORY_COM_HOST}/${ARTIFACTORY_DOCKER_REPO}"
-      tag="${CI_COMMIT_SHA}"
+      tag="${CI_COMMIT_SHORT_SHA}"
       tmpdir="$(mktemp -d)"
       auth_dir="$tmpdir/artifactory-auth"
       auth_file="$auth_dir/auth.json"
@@ -231,6 +231,118 @@ upload_images:
   after_script:
     - !reference [.publish_to_nix_bin_cache, script]
 
+render_k3s_test_chart:
+  stage: deploy
+  image: ${NIX_IMAGE}
+  tags:
+    - x86-nix
+  extends:
+    - .nix_build_setup
+    - .build_job_timeouts
+  needs:
+    - upload_images
+  script:
+    - |
+      set -euo pipefail
+
+      : "${ARTIFACTORY_COM_HOST:?ARTIFACTORY_COM_HOST is required}"
+      : "${ARTIFACTORY_DOCKER_REPO:?ARTIFACTORY_DOCKER_REPO is required}"
+
+      repo="${ARTIFACTORY_COM_HOST}/${ARTIFACTORY_DOCKER_REPO}"
+      tag="${CI_COMMIT_SHORT_SHA}"
+      chart_repo="oci://${ARTIFACTORY_COM_HOST}/devex-helm_local"
+      chart_version="0.1.0-${CI_COMMIT_SHORT_SHA}"
+      region="us-east-2"
+      bucket="test-sai-nix-cache"
+      tmpdir="$(mktemp -d)"
+      overlay="$tmpdir/k3s-test-values.yaml"
+      rendered="$tmpdir/rio-rendered.yaml"
+      chartdir="$tmpdir/rio-build-chart"
+      chartpkg="$tmpdir/rio-build-${chart_version}.tgz"
+      helm_bin="$(nix build --no-link --print-out-paths nixpkgs#kubernetes-helm)/bin/helm"
+
+      jwt_seed="${RIO_JWT_SIGNING_SEED_B64:-$(nix eval --impure --raw --expr '(import ./nix/tests/lib/jwt-keys.nix).seedB64')}"
+      jwt_pubkey="${RIO_JWT_PUBLIC_KEY_B64:-$(nix eval --impure --raw --expr '(import ./nix/tests/lib/jwt-keys.nix).pubkeyB64')}"
+
+      {
+        printf '%s\n' 'global:'
+        printf '%s\n' '  image:'
+        printf '%s\n' "    registry: \"${repo}\""
+        printf '%s\n' "    tag: \"${tag}\""
+        printf '%s\n' "  region: \"${region}\""
+        printf '%s\n' ''
+        printf '%s\n' 'namespaces:'
+        printf '%s\n' '  create: true'
+        printf '%s\n' ''
+        printf '%s\n' 'gateway:'
+        printf '%s\n' '  service:'
+        printf '%s\n' '    type: NodePort'
+        printf '%s\n' '    nodePort: 32222'
+        printf '%s\n' ''
+        printf '%s\n' 'store:'
+        printf '%s\n' '  chunkBackend:'
+        printf '%s\n' '    endpoint: ""'
+        printf '%s\n' "    bucket: \"${bucket}\""
+        printf '%s\n' '  extraEnv:'
+        printf '%s\n' '    - name: AWS_REGION'
+        printf '%s\n' "      value: \"${region}\""
+        printf '%s\n' '    - name: AWS_DEFAULT_REGION'
+        printf '%s\n' "      value: \"${region}\""
+        printf '%s\n' ''
+        printf '%s\n' 'jwt:'
+        printf '%s\n' '  enabled: true'
+        printf '%s\n' "  publicKey: \"${jwt_pubkey}\""
+      } >"$overlay"
+
+      rm -rf "$chartdir"
+      mkdir -p "$chartdir/charts"
+      cp -r infra/helm/rio-build/. "$chartdir/"
+      chmod -R u+w "$chartdir"
+      ln -s "$(nix build --no-link --print-out-paths .#helm.postgresql)" "$chartdir/charts/postgresql"
+      "$helm_bin" template rio "$chartdir" \
+        --namespace rio-system \
+        -f "$chartdir/values/dev.yaml" \
+        -f "$overlay" \
+        --set jwt.enabled=true \
+        --set jwt.signingSeed="$jwt_seed" \
+        --set jwt.publicKey="$jwt_pubkey" \
+        >"$rendered"
+      "$helm_bin" package "$chartdir" -d "$tmpdir" --version "$chart_version" --app-version "$CI_COMMIT_SHORT_SHA"
+
+      "$helm_bin" registry login "${ARTIFACTORY_COM_HOST}" \
+        -u "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED}" \
+        -p "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED}"
+      chart_ref="${chart_repo}/rio-build"
+      if "$helm_bin" show chart "$chart_ref" --version "$chart_version" >/dev/null 2>&1; then
+        echo "Chart already exists in Artifactory: $chart_ref:$chart_version"
+      else
+        "$helm_bin" push "$chartpkg" "$chart_repo"
+      fi
+
+      printf '%s\n' 'To deploy or upgrade on the k3s node:' ''
+      printf '%s\n' "  helm registry login ${ARTIFACTORY_COM_HOST}"
+      printf '%s\n' '  helm upgrade --install rio \'
+      printf '%s\n' "    ${chart_ref} \"
+      printf '%s\n' "    --version ${chart_version} \"
+      printf '%s\n' '    --namespace rio-system \'
+      printf '%s\n' '    --create-namespace \'
+      printf '%s\n' '    -f k3s-test-values.yaml \'
+      printf '%s\n' '    --set jwt.enabled=true \'
+      printf '%s\n' '    --set jwt.signingSeed="$RIO_JWT_SIGNING_SEED_B64" \'
+      printf '%s\n' '    --set jwt.publicKey="$RIO_JWT_PUBLIC_KEY_B64"'
+      printf '%s\n' ''
+
+      rm -rf artifacts
+      mkdir -p artifacts/helm
+      cp "$overlay" artifacts/helm/k3s-test-values.yaml
+      cp "$chartpkg" artifacts/helm/
+  artifacts:
+    paths:
+      - artifacts/helm
+    expire_in: 1 week
+  after_script:
+    - !reference [.publish_to_nix_bin_cache, script]
+
 # .publish_image:
 #   stage: build
 #   image: ${NIX_IMAGE}
@@ -286,14 +398,14 @@ upload_images:
 #     - .publish_image
 #   variables:
 #     KUBERNETES_NODE_SELECTOR_ARCH: "kubernetes.io/arch=amd64"
-#     DESTINATION_IMAGE: "docker://${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-amd64"
+#     DESTINATION_IMAGE: "docker://${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHORT_SHA}-amd64"
 #
 # publish_image_arm64:
 #   extends:
 #     - .publish_image
 #   variables:
 #     KUBERNETES_NODE_SELECTOR_ARCH: "kubernetes.io/arch=arm64"
-#     DESTINATION_IMAGE: "docker://${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-arm64"
+#     DESTINATION_IMAGE: "docker://${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHORT_SHA}-arm64"
 #
 # publish_image_manifest:
 #   stage: deploy
@@ -311,9 +423,9 @@ upload_images:
 #       : "${ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_USER_PROTECTED is required}"
 #       : "${ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED:?ARTIFACTORY_COM_SHIELDAI_TOKEN_PROTECTED is required}"
 #
-#       AMD64_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-amd64"
-#       ARM64_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}-arm64"
-#       UNIFIED_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHA}"
+#       AMD64_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHORT_SHA}-amd64"
+#       ARM64_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHORT_SHA}-arm64"
+#       UNIFIED_IMAGE="${ARTIFACTORY_COM_HOST}/fabricator-images/fab:${CI_COMMIT_SHORT_SHA}"
 #
 #       nix profile add nixpkgs#crane
 #
