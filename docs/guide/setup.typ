@@ -30,6 +30,11 @@
   export NIX_SSHOPTS="-i ~/.ssh/rio_key"
   ```
 
++ If your deployment uses the rio-build SSH CA, place the signed cert next to
+  the private key as `~/.ssh/rio_key-cert.pub` and add the CA trust anchor to
+  `authorized_keys` as `cert-authority,principals="team-infra" ssh-ed25519 ...`.
+  OpenSSH will then send the cert automatically when the private key is used.
+
 == Client-Side `nix.conf`
 
 For remote store usage, no special client configuration is needed beyond SSH access, with one exception: SSH connection multiplexing.

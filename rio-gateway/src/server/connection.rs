@@ -21,11 +21,13 @@ use rio_proto::StoreServiceClient;
 use russh::keys::PublicKey;
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::{ChannelId, ChannelWriteHalf, Disconnect};
+use ssh_key::Certificate;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::transport::Channel;
 use tracing::{Instrument, debug, error, info, trace, warn};
 
+use super::AuthorizedKeyEntry;
 use super::AuthorizedKeys;
 use super::session_jwt::{mint_session_jwt, refresh_session_jwt};
 use crate::handler::SessionJwt;
@@ -1011,48 +1013,173 @@ impl Drop for ConnectionHandler {
     }
 }
 
-/// Normalize an `authorized_keys` comment into a tenant name.
+/// Matched SSH auth entry.
+enum AuthorizedMatch<'a> {
+    Raw(&'a PublicKey),
+    Certificate {
+        authority: &'a AuthorizedKeyEntry,
+        certificate: &'a Certificate,
+    },
+}
+
+impl<'a> AuthorizedMatch<'a> {
+    fn tenant_name(&self) -> Option<NormalizedName> {
+        match self {
+            Self::Raw(key) => normalize_key_comment(
+                key.comment().as_bytes(),
+                &key.fingerprint(Default::default()),
+            ),
+            Self::Certificate {
+                authority,
+                certificate,
+            } => {
+                if !authority.key().comment().is_empty() {
+                    return normalize_tenant_label(
+                        "certificate-authority comment",
+                        authority.key().comment().as_bytes(),
+                        &authority.key().fingerprint(Default::default()),
+                    );
+                }
+
+                if certificate.valid_principals().len() == 1 {
+                    return normalize_tenant_label(
+                        "ssh certificate principal",
+                        certificate.valid_principals()[0].as_bytes(),
+                        &authority.key().fingerprint(Default::default()),
+                    );
+                }
+
+                if let Some(principals) = authority.principals()
+                    && principals.len() == 1
+                {
+                    return normalize_tenant_label(
+                        "authorized_keys principals",
+                        principals[0].as_bytes(),
+                        &authority.key().fingerprint(Default::default()),
+                    );
+                }
+
+                None
+            }
+        }
+    }
+}
+
+fn find_authorized_entry<'a>(
+    mut entries: impl Iterator<Item = &'a AuthorizedKeyEntry>,
+    key: &'a PublicKey,
+    user: &str,
+) -> Option<AuthorizedMatch<'a>> {
+    let cert = key.key_data().certificate();
+
+    entries.find_map(|entry| match (entry, cert) {
+        (AuthorizedKeyEntry::PublicKey(authorized), None)
+            if authorized.key_data() == key.key_data() =>
+        {
+            Some(AuthorizedMatch::Raw(authorized))
+        }
+        (
+            AuthorizedKeyEntry::CertificateAuthority {
+                key: authority,
+                principals,
+            },
+            Some(cert),
+        ) if certificate_matches_authority(authority, principals.as_deref(), cert, user) => {
+            Some(AuthorizedMatch::Certificate {
+                authority: entry,
+                certificate: cert,
+            })
+        }
+        _ => None,
+    })
+}
+
+fn certificate_matches_authority(
+    authority: &PublicKey,
+    principals: Option<&[String]>,
+    certificate: &Certificate,
+    user: &str,
+) -> bool {
+    if !certificate.cert_type().is_user() {
+        debug!(user, "rejecting non-user SSH certificate");
+        return false;
+    }
+
+    if let Err(e) = certificate.validate([&authority.fingerprint(Default::default())]) {
+        debug!(user, error = %e, "certificate validation failed");
+        return false;
+    }
+
+    if let Some(allowed_principals) = principals {
+        if allowed_principals.is_empty() {
+            return false;
+        }
+        if !certificate.valid_principals().iter().any(|principal| {
+            allowed_principals
+                .iter()
+                .any(|allowed| allowed == principal)
+        }) {
+            debug!(
+                user,
+                "certificate principal not allowed by cert-authority entry"
+            );
+            return false;
+        }
+    }
+
+    let tenant_identity_resolvable = !authority.comment().is_empty()
+        || certificate.valid_principals().len() == 1
+        || principals.is_some_and(|allowed| allowed.len() == 1);
+    if !tenant_identity_resolvable {
+        debug!(user, "certificate has no unambiguous tenant identity");
+        return false;
+    }
+
+    true
+}
+
+/// Normalize a tenant label into a tenant name.
 ///
 /// Three outcomes per `NormalizedName::new`:
 ///
 /// - `Ok(name)` → multi-tenant mode with a valid tenant identifier.
 /// - `Err(Empty)` → single-tenant mode. Intentional — the operator
-///   left the comment blank. `None`, no noise.
+///   left the label blank. `None`, no noise.
 /// - `Err(InteriorWhitespace)` → MISCONFIGURED. The operator typo'd
-///   `team a` instead of `team-a` in `authorized_keys`. Degrade to
-///   single-tenant (the comment isn't a usable identifier — same
-///   outcome as Empty) but SURFACE the misconfig: `warn!` makes it
-///   visible in logs, `rio_gateway_auth_degraded_total{reason=
-///   interior_whitespace}` makes it alertable. Without this, builds
-///   succeed in single-tenant mode and the operator never learns
-///   their tenant isolation is silently off.
+///   `team a` instead of `team-a`. Degrade to single-tenant (the label
+///   isn't a usable identifier — same outcome as Empty) but SURFACE
+///   the misconfig: `warn!` makes it visible in logs,
+///   `rio_gateway_auth_degraded_total{reason=interior_whitespace}`
+///   makes it alertable. Without this, builds succeed in single-tenant
+///   mode and the operator never learns their tenant isolation is
+///   silently off.
 ///
 /// Extracted as a free function so tests can assert the counter fires
 /// without constructing a full `ConnectionHandler` (which needs live
-/// gRPC clients). Takes `key_fingerprint` as `impl Display` — the call
-/// site passes `matched.fingerprint(Default::default())`; tests pass
-/// a string literal.
+/// gRPC clients). Takes `key_fingerprint` as `impl Display`.
 // r[impl gw.auth.tenant-from-key-comment]
-fn normalize_key_comment(
+fn normalize_tenant_label(
+    source: &str,
     comment: &[u8],
     key_fingerprint: &dyn std::fmt::Display,
 ) -> Option<NormalizedName> {
     // ssh-key 0.7 (via russh 0.61) models comments as raw bytes — RFC
     // 4251 strings need not be UTF-8. A tenant name must be a string:
     // treat invalid UTF-8 exactly like interior whitespace below — a
-    // MISCONFIGURED authorized_keys entry → degrade to single-tenant,
-    // but WARN + bump the counter so the operator notices. Strict
-    // `from_utf8` (not `Comment::as_str_lossy`): lossy truncates to the
-    // longest valid prefix, which could silently turn a corrupted
-    // `team-alpha\xFF…` comment into the REAL tenant `team-alpha`.
+    // MISCONFIGURED auth entry → degrade to single-tenant, but WARN +
+    // bump the counter so the operator notices. Strict `from_utf8`
+    // (not `Comment::as_str_lossy`): lossy truncates to the longest
+    // valid prefix, which could silently turn a corrupted
+    // `team-alpha\xFF…` label into the REAL tenant `team-alpha`.
     let comment = match std::str::from_utf8(comment) {
         Ok(comment) => comment,
         Err(_) => {
             warn!(
+                source,
                 key_fingerprint = %key_fingerprint,
-                "authorized_keys comment is not valid UTF-8 — \
-                 degrading to single-tenant mode; re-write the comment \
-                 as plain UTF-8 (e.g. `team-a`)"
+                "{source} is not valid UTF-8 — \
+                 degrading to single-tenant mode; re-write it as plain UTF-8 \
+                 (e.g. `team-a`)"
             );
             metrics::counter!(
                 "rio_gateway_auth_degraded_total",
@@ -1064,15 +1191,16 @@ fn normalize_key_comment(
     };
     match NormalizedName::new(comment) {
         Ok(name) => Some(name),
-        // Intentional single-tenant: empty comment. No noise.
+        // Intentional single-tenant: empty label. No noise.
         Err(NameError::Empty) => None,
         // Misconfigured: interior whitespace. Degrade + warn.
         Err(NameError::InteriorWhitespace(raw)) => {
             warn!(
+                source,
                 comment = %raw,
                 key_fingerprint = %key_fingerprint,
-                "authorized_keys comment has interior whitespace — \
-                 degrading to single-tenant mode; fix the comment \
+                "{source} has interior whitespace — \
+                 degrading to single-tenant mode; fix it \
                  (e.g. `team a` → `team-a`)"
             );
             metrics::counter!(
@@ -1083,6 +1211,13 @@ fn normalize_key_comment(
             None
         }
     }
+}
+
+fn normalize_key_comment(
+    comment: &[u8],
+    key_fingerprint: &dyn std::fmt::Display,
+) -> Option<NormalizedName> {
+    normalize_tenant_label("authorized_keys comment", comment, key_fingerprint)
 }
 
 impl Handler for ConnectionHandler {
@@ -1114,7 +1249,7 @@ impl Handler for ConnectionHandler {
     // r[impl gw.conn.real-connection-marker]
     async fn auth_publickey_offered(
         &mut self,
-        _user: &str,
+        user: &str,
         key: &PublicKey,
     ) -> Result<Auth, Self::Error> {
         // Receiving an offered key means KEX completed and a
@@ -1127,12 +1262,7 @@ impl Handler for ConnectionHandler {
         // `auth_publickey_offered` → `auth_publickey` path is unaffected.
         self.mark_real_connection();
         self.ensure_permit()?;
-        let known = self
-            .authorized_keys
-            .load()
-            .iter()
-            .any(|authorized| authorized.key_data() == key.key_data());
-        if known {
+        if find_authorized_entry(self.authorized_keys.load().iter(), key, user).is_some() {
             Ok(Auth::Accept)
         } else {
             debug!(peer = ?self.peer_addr, "offered key not in authorized_keys");
@@ -1156,32 +1286,10 @@ impl Handler for ConnectionHandler {
         // match the client's key against our loaded entries, then read
         // .comment() from the MATCHED entry.
         let keys = self.authorized_keys.load();
-        let matched = keys
-            .iter()
-            .find(|authorized| authorized.key_data() == key.key_data());
+        let matched = find_authorized_entry(keys.iter(), key, user);
 
         if let Some(matched) = matched {
-            // Normalize via the shared newtype so every tenant-name
-            // consumer (scheduler, store, quota cache) sees the exact
-            // same bytes. The `Option<NormalizedName>` type IS the
-            // mode flag, threaded all the way through `run_protocol` /
-            // `SessionContext` / `translate::build_submit_request`.
-            // No downstream `.trim()` or `.is_empty()` checks needed
-            // — the type guarantees the `Some` case is trimmed,
-            // non-empty, and whitespace-free.
-            //
-            // Interior whitespace (`"team a"`) is a MISCONFIGURED
-            // authorized_keys entry — degrade to single-tenant (same
-            // as Empty; the comment isn't a usable identifier) but
-            // WARN + bump `rio_gateway_auth_degraded_total` so the
-            // operator notices their tenant isolation is off. The
-            // helper is extracted for direct unit-testability (no
-            // full `ConnectionHandler` needed to assert the counter
-            // fires).
-            self.tenant_name = normalize_key_comment(
-                matched.comment().as_bytes(),
-                &matched.fingerprint(Default::default()),
-            );
+            self.tenant_name = matched.tenant_name();
 
             // r[impl gw.jwt.dual-mode+2]
             //
@@ -1746,7 +1854,8 @@ mod tests {
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
 
         // Server with ZERO authorized keys — every offer is rejected.
-        let mut server = super::super::GatewayServer::new(store, sched, vec![]);
+        let mut server =
+            super::super::GatewayServer::new(store, sched, Vec::<AuthorizedKeyEntry>::new());
         let mut handler = server.new_client(None);
 
         assert!(!handler.auth_attempted, "precondition: fresh handler");
@@ -1767,6 +1876,97 @@ mod tests {
             handler.stage.load(Ordering::Relaxed),
             ConnStage::AuthAttempted as u8,
             "stage must advance to auth-attempted"
+        );
+        Ok(())
+    }
+
+    fn make_user_certificate(
+        ca_key: &ssh_key::PrivateKey,
+        subject_key: &ssh_key::PrivateKey,
+        principal: &str,
+    ) -> anyhow::Result<ssh_key::Certificate> {
+        let nonce = vec![7u8; ssh_key::certificate::Builder::RECOMMENDED_NONCE_SIZE];
+        let mut builder = ssh_key::certificate::Builder::new(
+            nonce,
+            subject_key.public_key().key_data().clone(),
+            0,
+            u64::MAX,
+        )?;
+        builder.cert_type(ssh_key::certificate::CertType::User)?;
+        builder.valid_principal(principal)?;
+        builder.comment(principal)?;
+        Ok(builder.sign(ca_key)?)
+    }
+
+    #[tokio::test]
+    async fn auth_publickey_accepts_user_certificate() -> anyhow::Result<()> {
+        use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+        use russh::server::Server as _;
+
+        let (_s, store_addr, _sh) = spawn_mock_store().await?;
+        let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
+        let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
+        let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+
+        let ca_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
+        let user_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
+        let cert = make_user_certificate(&ca_key, &user_key, "team-infra")?;
+        let cert_pub = ssh_key::PublicKey::new(cert.clone().into(), "");
+        let ca_entry = AuthorizedKeyEntry::CertificateAuthority {
+            key: ca_key.public_key().clone(),
+            principals: Some(vec!["team-infra".to_string()]),
+        };
+
+        let mut server = super::super::GatewayServer::new(store, sched, vec![ca_entry]);
+        let mut handler = server.new_client(None);
+
+        let offered = handler.auth_publickey_offered("nix", &cert_pub).await?;
+        assert!(matches!(offered, Auth::Accept));
+
+        let accepted = handler.auth_publickey("nix", &cert_pub).await?;
+        assert!(matches!(accepted, Auth::Accept));
+        assert_eq!(
+            handler
+                .tenant_name
+                .as_ref()
+                .map(|n| n.to_string())
+                .as_deref(),
+            Some("team-infra"),
+            "certificate principal should become tenant name"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auth_publickey_rejects_certificate_wrong_principal() -> anyhow::Result<()> {
+        use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+        use russh::server::Server as _;
+
+        let (_s, store_addr, _sh) = spawn_mock_store().await?;
+        let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
+        let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
+        let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+
+        let ca_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
+        let user_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
+        let cert = make_user_certificate(&ca_key, &user_key, "other-team")?;
+        let cert_pub = ssh_key::PublicKey::new(cert.clone().into(), "");
+        let ca_entry = AuthorizedKeyEntry::CertificateAuthority {
+            key: ca_key.public_key().clone(),
+            principals: Some(vec!["team-infra".to_string()]),
+        };
+
+        let mut server = super::super::GatewayServer::new(store, sched, vec![ca_entry]);
+        let mut handler = server.new_client(None);
+
+        let offered = handler.auth_publickey_offered("nix", &cert_pub).await?;
+        assert!(matches!(offered, Auth::Reject { .. }));
+
+        let rejected = handler.auth_publickey("nix", &cert_pub).await?;
+        assert!(matches!(rejected, Auth::Reject { .. }));
+        assert!(
+            handler.tenant_name.is_none(),
+            "rejected certificate must not set tenant name"
         );
         Ok(())
     }
@@ -1809,7 +2009,8 @@ mod tests {
         let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
         let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
-        let mut server = super::super::GatewayServer::new(store, sched, vec![]);
+        let mut server =
+            super::super::GatewayServer::new(store, sched, Vec::<AuthorizedKeyEntry>::new());
         let mut handler = server.new_client(None);
 
         let real = channel_id(1);
@@ -1882,7 +2083,8 @@ mod tests {
         let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
         let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
-        let mut server = super::super::GatewayServer::new(store, sched, vec![]);
+        let mut server =
+            super::super::GatewayServer::new(store, sched, Vec::<AuthorizedKeyEntry>::new());
         let handler = server.new_client(None);
 
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;

@@ -16,6 +16,44 @@ use rio_common::signal::Token as CancellationToken;
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use tracing::{debug, info, warn};
 
+/// One `authorized_keys` entry the gateway understands.
+#[derive(Clone, Debug)]
+pub enum AuthorizedKeyEntry {
+    /// Raw SSH public key.
+    PublicKey(PublicKey),
+    /// SSH certificate authority trust anchor.
+    CertificateAuthority {
+        /// Trusted CA public key.
+        key: PublicKey,
+        /// Optional principal allowlist from `principals=...`.
+        principals: Option<Vec<String>>,
+    },
+}
+
+impl AuthorizedKeyEntry {
+    /// Trusted public key for this entry.
+    pub fn key(&self) -> &PublicKey {
+        match self {
+            Self::PublicKey(key) => key,
+            Self::CertificateAuthority { key, .. } => key,
+        }
+    }
+
+    /// Are there allowed principals on this CA entry?
+    pub fn principals(&self) -> Option<&[String]> {
+        match self {
+            Self::PublicKey(_) => None,
+            Self::CertificateAuthority { principals, .. } => principals.as_deref(),
+        }
+    }
+}
+
+impl From<PublicKey> for AuthorizedKeyEntry {
+    fn from(key: PublicKey) -> Self {
+        Self::PublicKey(key)
+    }
+}
+
 /// Load or generate an SSH host key.
 pub fn load_or_generate_host_key(path: &Path) -> anyhow::Result<PrivateKey> {
     if path.exists() {
@@ -66,35 +104,78 @@ pub fn load_or_generate_host_key(path: &Path) -> anyhow::Result<PrivateKey> {
 }
 
 // r[impl sec.boundary.ssh-auth]
-/// Load authorized public keys from a file in standard `authorized_keys` format.
-pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<PublicKey>> {
+/// Load SSH auth entries from a file in `authorized_keys` format.
+pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<AuthorizedKeyEntry>> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read authorized_keys from {}", path.display()))?;
 
     let mut keys = Vec::new();
-    for (i, line) in content.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line.parse::<PublicKey>() {
-            Ok(key) => {
-                debug!(line = i + 1, "loaded authorized key");
-                keys.push(key);
-            }
+    for (i, entry) in ssh_key::authorized_keys::AuthorizedKeys::new(&content).enumerate() {
+        let line = i + 1;
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(e) => {
                 warn!(
-                    line = i + 1,
+                    line,
                     error = %e,
                     "skipping invalid authorized_keys entry"
                 );
+                continue;
             }
+        };
+
+        let mut cert_authority = false;
+        let mut principals: Option<Vec<String>> = None;
+        let mut unsupported = Vec::new();
+        for opt in entry.config_opts().iter() {
+            if opt == "cert-authority" {
+                cert_authority = true;
+                continue;
+            }
+            if let Some(principals_str) = opt.strip_prefix("principals=") {
+                let principals_str = principals_str
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(principals_str);
+                principals = Some(
+                    principals_str
+                        .split(',')
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                );
+                continue;
+            }
+            unsupported.push(opt.to_string());
+        }
+
+        if !unsupported.is_empty() {
+            warn!(
+                line,
+                options = %unsupported.join(","),
+                "skipping unsupported authorized_keys entry"
+            );
+            continue;
+        }
+
+        let key = entry.public_key().clone();
+        if cert_authority {
+            debug!(line, "loaded certificate authority");
+            keys.push(AuthorizedKeyEntry::CertificateAuthority { key, principals });
+        } else if principals.is_some() {
+            warn!(
+                line,
+                "skipping principals option on non-cert-authority authorized_keys entry"
+            );
+        } else {
+            debug!(line, "loaded authorized key");
+            keys.push(AuthorizedKeyEntry::PublicKey(key));
         }
     }
 
     if keys.is_empty() {
         anyhow::bail!(
-            "no valid authorized keys loaded from {}; server would reject all SSH connections",
+            "no valid SSH auth entries loaded from {}; server would reject all SSH connections",
             path.display()
         );
     }
@@ -107,7 +188,7 @@ pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<PublicKey>> {
 /// (`.load()` per offered key — read-heavy) never blocks the watcher's
 /// rare `.store()`. Wrapped in an outer `Arc` so the watcher task,
 /// `GatewayServer`, and every `ConnectionHandler` share one instance.
-pub type AuthorizedKeys = Arc<ArcSwap<Vec<PublicKey>>>;
+pub type AuthorizedKeys = Arc<ArcSwap<Vec<AuthorizedKeyEntry>>>;
 
 /// Poll interval for [`spawn_authorized_keys_watcher`]. kubelet refreshes
 /// projected-Secret mounts ~60s after the Secret changes; 10s polling
@@ -237,7 +318,7 @@ mod tests {
         let keys = load_authorized_keys(tmp.path()).expect("should load");
         assert_eq!(keys.len(), 1);
         assert_eq!(
-            keys[0].comment().as_str()?,
+            keys[0].key().comment().as_str()?,
             "team-infra",
             "comment field should be preserved from the authorized_keys line"
         );
@@ -256,10 +337,34 @@ mod tests {
         let keys = load_authorized_keys(tmp.path()).expect("should load");
         assert_eq!(keys.len(), 1);
         assert_eq!(
-            keys[0].comment().as_str()?,
+            keys[0].key().comment().as_str()?,
             "",
             "no comment → empty string (single-tenant mode)"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_authorized_keys_parses_cert_authority() -> anyhow::Result<()> {
+        let ca_key = make_valid_pubkey_line()?;
+        let tmp = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            tmp.path(),
+            format!("cert-authority,principals=\"team-infra\" {ca_key} team-infra\n"),
+        )?;
+
+        let keys = load_authorized_keys(tmp.path()).expect("should load");
+        assert_eq!(keys.len(), 1);
+        match &keys[0] {
+            AuthorizedKeyEntry::CertificateAuthority { key, principals } => {
+                assert_eq!(key.comment().as_str()?, "team-infra");
+                assert_eq!(
+                    principals.as_ref().map(|p| p.as_slice()),
+                    Some(&["team-infra".to_string()][..])
+                );
+            }
+            other => panic!("expected certificate authority entry, got {other:?}"),
+        }
         Ok(())
     }
 
@@ -281,7 +386,7 @@ mod tests {
 
         let err = load_authorized_keys(tmp.path()).expect_err("should bail");
         assert!(
-            err.to_string().contains("no valid authorized keys"),
+            err.to_string().contains("no valid SSH auth entries"),
             "got: {err}"
         );
         Ok(())

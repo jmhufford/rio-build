@@ -8,8 +8,8 @@ pub(crate) mod session_jwt;
 
 pub use connection::ConnectionHandler;
 pub use keys::{
-    AUTHORIZED_KEYS_POLL_INTERVAL, AuthorizedKeys, load_authorized_keys, load_or_generate_host_key,
-    spawn_authorized_keys_watcher,
+    AUTHORIZED_KEYS_POLL_INTERVAL, AuthorizedKeyEntry, AuthorizedKeys, load_authorized_keys,
+    load_or_generate_host_key, spawn_authorized_keys_watcher,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,7 @@ use rio_common::config::JwtConfig;
 use rio_common::signal::Token as CancellationToken;
 use rio_proto::SchedulerServiceClient;
 use rio_proto::StoreServiceClient;
-use russh::keys::{PrivateKey, PublicKey};
+use russh::keys::PrivateKey;
 use russh::server::{Server as _, run_stream};
 use russh::{Disconnect, MethodKind, MethodSet};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -260,11 +260,18 @@ pub struct GatewayServer {
 }
 
 impl GatewayServer {
-    pub fn new(
+    pub fn new<I, T>(
         store_client: StoreServiceClient<Channel>,
         scheduler_client: SchedulerServiceClient<Channel>,
-        authorized_keys: Vec<PublicKey>,
-    ) -> Self {
+        authorized_keys: I,
+    ) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<AuthorizedKeyEntry>,
+    {
+        let authorized_keys: Vec<AuthorizedKeyEntry> =
+            authorized_keys.into_iter().map(Into::into).collect();
+
         if authorized_keys.is_empty() {
             warn!("no authorized keys configured; all SSH connections will be rejected");
         }
