@@ -7,18 +7,18 @@ share a single cluster with data isolation and resource controls.
 
 = Tenant Identity
 
-Tenants are identified via SSH key mapping. The gateway's `authorized_keys`
-file includes tenant annotations:
+Tenants are identified via SSH cert principal mapping. The gateway's
+`authorized_keys` file includes trusted CA entries:
 
 ```
-# Format: <key-type> <public-key> <tenant-name>
-ssh-ed25519 AAAA... team-infra
-ssh-ed25519 BBBB... team-platform
+# Format: cert-authority [principals="allow,list"] <ca-public-key>
+cert-authority ssh-ed25519 AAAA...
+cert-authority principals="team-infra,team-platform" ssh-ed25519 BBBB...
 ```
 
 Each SSH connection is associated with exactly one tenant. See
 #rref("gw.auth.tenant-from-key-comment") for how the gateway extracts the
-tenant name from the `authorized_keys` entry comment, and
+tenant name from the cert principal on the matched user certificate, and
 #rref("sched.tenant.resolve") for how the scheduler resolves the name to a
 UUID.
 

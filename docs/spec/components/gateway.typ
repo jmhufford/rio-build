@@ -1065,14 +1065,14 @@ fetch). The optimization:
 = Authentication + Tenant Identity
 
 #r("gw.auth.tenant-from-key-comment")[
-  The tenant name lives in the *server-side `authorized_keys` entry's comment
-  field*, not the client's key (SSH key authentication sends raw key data
-  only). During `auth_publickey`, the gateway matches the client's presented
-  key against its loaded entries via `.find()`, then reads `.comment()` from
-  the *matched entry* to get the tenant name. This is stored on the connection
-  and passed through to `SubmitBuildRequest.tenant_name`. Empty comment =
-  single-tenant mode (tenant name is empty string → scheduler treats as
-  `None`).
+  The tenant name lives in the *cert principal on the matched user
+  certificate*, not the client's key (SSH key authentication sends raw key
+  data only). During `auth_publickey`, the gateway matches the client's
+  presented key against its loaded entries via `.find()`, validates any
+  matching cert against the trusted CA, then reads the cert's single valid
+  principal to get the tenant name. This is stored on the connection and
+  passed through to `SubmitBuildRequest.tenant_name`. A CA `cert-authority`
+  comment is not used for routing.
 ]
 
 #r("gw.keys.hot-reload")[
@@ -1129,11 +1129,11 @@ fetch). The optimization:
 
 #r("gw.jwt.dual-mode+2")[
   Gateway auth is two-branched PERMANENTLY: `x-rio-tenant-token` header present
-  → JWT verify; absent → SSH-comment fallback. Operator selects the deployment
+  → JWT verify; absent → SSH-cert-principal fallback. Operator selects the deployment
   posture via the *two `[jwt]` knobs in `gateway.toml`* --- `key_path` and
   `required` (there is no separate `auth_mode` enum): `key_path` absent →
-  comment-fallback only (no JWT minting); `key_path` set with `required=false`
-  → mint-with-degrade (JWT minted on auth, downstream falls back to comment if
+  cert-principal fallback only (no JWT minting); `key_path` set with `required=false`
+  → mint-with-degrade (JWT minted on auth, downstream falls back to cert principal if
   verify fails); `key_path` set with `required=true` → mint-or-reject. Both
   paths stay maintained. (Does NOT bump #rref("gw.auth.tenant-from-key-comment").)
 ]

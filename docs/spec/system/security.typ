@@ -76,10 +76,11 @@
 - *Mitigations*: Protocol parser fuzzing (see `fuzz/rio-nix/`), global @nar size
   limits (`MAX_NAR_SIZE`); per-tenant build-submit rate limiting
   (#rref("gw.rate.per-tenant")); global connection cap
-  (#rref("gw.conn.cap")); SSH-key→tenant mapping via the server-side
-  `authorized_keys` comment (#rref("gw.auth.tenant-from-key-comment")).
+  (#rref("gw.conn.cap")); SSH cert principal→tenant mapping via the
+  server-side matched cert (#rref("gw.auth.tenant-from-key-comment")).
   Key-algorithm filtering is not provided --- the operator's `authorized_keys`
-  file is the operator's trust boundary.
+  file is the operator's trust boundary, and `cert-authority` lines only trust
+  the CA and optional principal allowlist.
 
 === Boundary 2: Gateway/Executor → Internal Services (gRPC)
 
@@ -476,10 +477,11 @@ Cilium overlay layer.
     [Implemented],
 
     [Authorized SSH keys#footnote[
-        The `authorized_keys` comment field carries the tenant name (e.g.,
-        `ssh-ed25519 AAAA... acme`). The gateway resolves this to a tenant UUID
-        via `SchedulerService.ResolveTenant` on SSH accept and mints a
-        per-session JWT with `Claims.sub = tenant_id`.
+        Raw `authorized_keys` entries carry the tenant name in the comment
+        field (e.g., `ssh-ed25519 AAAA... acme`). SSH CA entries carry the
+        tenant name in the cert principal. The gateway resolves the matched
+        identity to a tenant UUID via `SchedulerService.ResolveTenant` on SSH
+        accept and mints a per-session JWT with `Claims.sub = tenant_id`.
       ]],
     [Gateway],
     [Per-tenant lifecycle],

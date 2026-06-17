@@ -15,7 +15,7 @@
   ssh-ed25519 AAAA... team-infra
   ```
 
-  The comment field (`team-infra` above) is the tenant name. The gateway reads it from the server-side matched entry (NOT from the client's key — SSH auth sends raw key data only) and passes it through to the scheduler, which resolves it to a UUID via the `tenants` table. See #cross-link("/spec/components/gateway.typ")[`gw.auth.tenant-from-key-comment`] and #cross-link("/spec/components/scheduler.typ")[`sched.tenant.resolve`].
+  For raw SSH keys, the comment field (`team-infra` above) is the tenant name. For SSH CA certs, the cert principal is the tenant name. The gateway reads it from the server-side matched entry (NOT from the client's key — SSH auth sends raw key data only) and passes it through to the scheduler, which resolves it to a UUID via the `tenants` table. See #cross-link("/spec/components/gateway.typ")[`gw.auth.tenant-from-key-comment`] and #cross-link("/spec/components/scheduler.typ")[`sched.tenant.resolve`].
 
   *Dual-mode auth* is permanent — operator choice per-deployment:
 

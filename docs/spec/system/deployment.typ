@@ -141,9 +141,9 @@ After deployment:
 cargo xtask k8s cli -p k3s -- create-tenant my-team
 cargo xtask k8s cli -p k3s -- status
 
-# 2. SSH key with tenant-name comment. The gateway maps the
-#    authorized_keys comment field to tenant_name (server-side
-#    comment, not the client's key comment).
+# 2. SSH key with tenant-name comment, or SSH CA cert with tenant
+#    principal. The gateway maps raw-key comments or cert principals
+#    to tenant_name (server-side identity, not the client's key).
 ssh-keygen -t ed25519 -C my-team -f ~/.ssh/rio_key -N ''
 kubectl -n rio-system create secret generic rio-gateway-ssh \
   --from-file=authorized_keys=~/.ssh/rio_key.pub \

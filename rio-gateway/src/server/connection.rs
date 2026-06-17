@@ -1033,28 +1033,10 @@ impl<'a> AuthorizedMatch<'a> {
                 authority,
                 certificate,
             } => {
-                if !authority.key().comment().is_empty() {
-                    return normalize_tenant_label(
-                        "certificate-authority comment",
-                        authority.key().comment().as_bytes(),
-                        &authority.key().fingerprint(Default::default()),
-                    );
-                }
-
                 if certificate.valid_principals().len() == 1 {
                     return normalize_tenant_label(
                         "ssh certificate principal",
                         certificate.valid_principals()[0].as_bytes(),
-                        &authority.key().fingerprint(Default::default()),
-                    );
-                }
-
-                if let Some(principals) = authority.principals()
-                    && principals.len() == 1
-                {
-                    return normalize_tenant_label(
-                        "authorized_keys principals",
-                        principals[0].as_bytes(),
                         &authority.key().fingerprint(Default::default()),
                     );
                 }
@@ -1127,9 +1109,7 @@ fn certificate_matches_authority(
         }
     }
 
-    let tenant_identity_resolvable = !authority.comment().is_empty()
-        || certificate.valid_principals().len() == 1
-        || principals.is_some_and(|allowed| allowed.len() == 1);
+    let tenant_identity_resolvable = certificate.valid_principals().len() == 1;
     if !tenant_identity_resolvable {
         debug!(user, "certificate has no unambiguous tenant identity");
         return false;
