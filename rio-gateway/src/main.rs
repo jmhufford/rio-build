@@ -75,11 +75,15 @@ async fn main() -> anyhow::Result<()> {
     // - Single (non-K8s): plain connect. VM tests and local dev.
     //
     // `connect_forever` → `None` only on shutdown (clean exit).
-    let Some((store_client, scheduler_client, _balance_guard)) =
+    let Some((store_client, scheduler_client, scheduler_admin_client, _balance_guard)) =
         rio_proto::client::connect_forever(&shutdown, || async {
             let (store, _) = rio_proto::client::connect(&cfg.store).await?;
             let (sched, guard) = rio_proto::client::connect(&cfg.scheduler).await?;
-            anyhow::Ok((store, sched, guard))
+            let (admin, _) = rio_proto::client::connect::<
+                rio_proto::AdminServiceClient<tonic::transport::Channel>,
+            >(&cfg.scheduler)
+            .await?;
+            anyhow::Ok((store, sched, admin, guard))
         })
         .await
     else {
@@ -151,12 +155,17 @@ async fn main() -> anyhow::Result<()> {
         info!("x-rio-service-token minting enabled on store PutPath");
     }
 
-    let server = rio_gateway::GatewayServer::new(store_client, scheduler_client, authorized_keys)
-        .with_rate_limiter(limiter)
-        .with_max_connections(cfg.max_connections)
-        .with_max_sessions(cfg.max_sessions)
-        .with_max_channels_per_connection(cfg.max_channels_per_connection)
-        .with_resolve_timeout(std::time::Duration::from_millis(cfg.resolve_timeout_ms));
+    let server = rio_gateway::GatewayServer::new(
+        store_client,
+        scheduler_client,
+        scheduler_admin_client,
+        authorized_keys,
+    )
+    .with_rate_limiter(limiter)
+    .with_max_connections(cfg.max_connections)
+    .with_max_sessions(cfg.max_sessions)
+    .with_max_channels_per_connection(cfg.max_channels_per_connection)
+    .with_resolve_timeout(std::time::Duration::from_millis(cfg.resolve_timeout_ms));
     let server = match service_signer {
         Some(s) => server.with_service_hmac_signer(s),
         None => server,

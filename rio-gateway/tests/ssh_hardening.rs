@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use rio_gateway::server::{GatewayServer, build_ssh_config};
 use rio_nix::protocol::handshake::{PROTOCOL_VERSION, WORKER_MAGIC_1, WORKER_MAGIC_2};
-use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+use rio_test_support::grpc::{spawn_mock_admin, spawn_mock_scheduler, spawn_mock_store};
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
 use russh::server::Server as _;
 use russh::{MethodKind, client};
@@ -170,8 +170,10 @@ async fn spawn_ssh_server_with(
 ) -> anyhow::Result<(SocketAddr, PrivateKey, tokio::task::JoinHandle<()>)> {
     let (_store, store_addr, _sh) = spawn_mock_store().await?;
     let (_sched, sched_addr, _sch) = spawn_mock_scheduler().await?;
+    let (_admin, admin_addr, _ah) = spawn_mock_admin().await?;
     let store_client = rio_proto::client::connect_single(&store_addr.to_string()).await?;
     let scheduler_client = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+    let scheduler_admin_client = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
 
     let client_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let client_pub = client_key.public_key().clone();
@@ -184,6 +186,7 @@ async fn spawn_ssh_server_with(
     let server = configure(GatewayServer::new(
         store_client,
         scheduler_client,
+        scheduler_admin_client,
         vec![client_pub],
     ));
     let srv_handle = tokio::spawn(async move {
@@ -1658,8 +1661,10 @@ async fn spawn_ssh_server_with_tenant_auth(
 )> {
     let (_store, store_addr, _sh) = spawn_mock_store().await?;
     let (sched, sched_addr, _sch) = spawn_mock_scheduler().await?;
+    let (_admin, admin_addr, _ah) = spawn_mock_admin().await?;
     let store_client = rio_proto::client::connect_single(&store_addr.to_string()).await?;
     let scheduler_client = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+    let scheduler_admin_client = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
 
     let tenant_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let mut tenant_pub = tenant_key.public_key().clone();
@@ -1676,8 +1681,13 @@ async fn spawn_ssh_server_with_tenant_auth(
 
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
     let server = configure(
-        GatewayServer::new(store_client, scheduler_client, vec![tenant_pub, plain_pub])
-            .with_jwt_signing_key(signing_key, rio_common::config::JwtConfig::default()),
+        GatewayServer::new(
+            store_client,
+            scheduler_client,
+            scheduler_admin_client,
+            vec![tenant_pub, plain_pub],
+        )
+        .with_jwt_signing_key(signing_key, rio_common::config::JwtConfig::default()),
     );
     let srv_handle = tokio::spawn(async move {
         if let Err(e) = server
@@ -1895,8 +1905,10 @@ async fn spawn_ssh_server_watching(
 )> {
     let (_store, store_addr, _sh) = spawn_mock_store().await?;
     let (_sched, sched_addr, _sch) = spawn_mock_scheduler().await?;
+    let (_admin, admin_addr, _ah) = spawn_mock_admin().await?;
     let store_client = rio_proto::client::connect_single(&store_addr.to_string()).await?;
     let scheduler_client = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+    let scheduler_admin_client = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
 
     let initial = rio_gateway::load_authorized_keys(&path)?;
 
@@ -1906,7 +1918,12 @@ async fn spawn_ssh_server_watching(
     let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = socket.local_addr()?;
 
-    let mut server = GatewayServer::new(store_client, scheduler_client, initial);
+    let mut server = GatewayServer::new(
+        store_client,
+        scheduler_client,
+        scheduler_admin_client,
+        initial,
+    );
     let shutdown = rio_common::signal::Token::new();
     rio_gateway::spawn_authorized_keys_watcher(
         server.authorized_keys_handle(),

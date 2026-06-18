@@ -1070,9 +1070,11 @@ fetch). The optimization:
   data only). During `auth_publickey`, the gateway matches the client's
   presented key against its loaded entries via `.find()`, validates any
   matching cert against the trusted CA, then reads the cert's single valid
-  principal to get the tenant name. This is stored on the connection and
-  passed through to `SubmitBuildRequest.tenant_name`. A CA `cert-authority`
-  comment is not used for routing.
+  principal to get the tenant name. If that tenant row does not exist yet,
+  the gateway provisions it through `AdminService.CreateTenant` before it
+  stores the name on the connection. The name is then passed through to
+  `SubmitBuildRequest.tenant_name`. A CA `cert-authority` comment is not used
+  for routing, and the CA can distribute certs without any builder involvement.
 ]
 
 #r("gw.keys.hot-reload")[
@@ -1134,8 +1136,10 @@ fetch). The optimization:
   `required` (there is no separate `auth_mode` enum): `key_path` absent →
   cert-principal fallback only (no JWT minting); `key_path` set with `required=false`
   → mint-with-degrade (JWT minted on auth, downstream falls back to cert principal if
-  verify fails); `key_path` set with `required=true` → mint-or-reject. Both
-  paths stay maintained. (Does NOT bump #rref("gw.auth.tenant-from-key-comment").)
+  verify fails); `key_path` set with `required=true` → mint-or-reject. On the
+  cert-principal path, the first valid principal auto-provisions the tenant row
+  before minting. Both paths stay maintained. (Does NOT bump
+  #rref("gw.auth.tenant-from-key-comment").)
 ]
 
 #r("gw.jwt.propagate")[

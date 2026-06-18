@@ -481,7 +481,8 @@ Cilium overlay layer.
         field (e.g., `ssh-ed25519 AAAA... acme`). SSH CA entries carry the
         tenant name in the cert principal. The gateway resolves the matched
         identity to a tenant UUID via `SchedulerService.ResolveTenant` on SSH
-        accept and mints a per-session JWT with `Claims.sub = tenant_id`.
+        accept, auto-creates the tenant row on first valid cert use, and
+        mints a per-session JWT with `Claims.sub = tenant_id`.
       ]],
     [Gateway],
     [Per-tenant lifecycle],

@@ -26,6 +26,9 @@ pub struct MockAdmin {
     /// Every ClearPoison drv_hash received. For asserting the CLI
     /// passed through the positional arg correctly.
     pub clear_poison_calls: Arc<RwLock<Vec<String>>>,
+    /// Every CreateTenant request received. For asserting cert auth
+    /// auto-provisions tenant rows.
+    pub create_tenant_calls: Arc<RwLock<Vec<types::CreateTenantRequest>>>,
     /// When set, the single `get_derivation_logs` chunk carries
     /// `is_complete = false` — the shape `try_s3` produces for a
     /// `.partial` blob and `try_ring_buffer` for a still-running build.
@@ -130,6 +133,7 @@ impl AdminService for MockAdmin {
         // Echo back a TenantInfo so the CLI's "returned no TenantInfo"
         // check passes.
         let req = request.into_inner();
+        self.create_tenant_calls.write().unwrap().push(req.clone());
         Ok(Response::new(types::CreateTenantResponse {
             tenant: Some(types::TenantInfo {
                 tenant_id: "00000000-0000-0000-0000-000000000000".into(),

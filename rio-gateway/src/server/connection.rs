@@ -16,8 +16,9 @@ use rio_auth::jwt;
 use rio_common::config::JwtConfig;
 use rio_common::signal::Token as CancellationToken;
 use rio_common::tenant::{NameError, NormalizedName};
-use rio_proto::SchedulerServiceClient;
 use rio_proto::StoreServiceClient;
+use rio_proto::types::CreateTenantRequest;
+use rio_proto::{AdminServiceClient, SchedulerServiceClient};
 use russh::keys::PublicKey;
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::{ChannelId, ChannelWriteHalf, Disconnect};
@@ -645,6 +646,7 @@ pub struct ConnectionHandler {
     pub(super) peer_addr: Option<SocketAddr>,
     pub(super) store_client: StoreServiceClient<Channel>,
     pub(super) scheduler_client: SchedulerServiceClient<Channel>,
+    pub(super) scheduler_admin_client: AdminServiceClient<Channel>,
     /// Shared with `GatewayServer` + the watcher task. `.load()` per
     /// auth attempt — NOT snapshotted at connection-accept, so a key
     /// rotated mid-handshake (between TCP accept and `auth_publickey`)
@@ -875,6 +877,35 @@ impl ConnectionHandler {
 
         let (token, claims) = mint_session_jwt(tenant_id, signing_key)?;
         Ok((token, claims))
+    }
+
+    /// Ensure cert-backed tenant exists before minting / accepting.
+    async fn ensure_tenant_exists(&mut self, tenant_name: &NormalizedName) -> anyhow::Result<()> {
+        let req = tonic::Request::new(CreateTenantRequest {
+            tenant_name: tenant_name.to_string(),
+            ..Default::default()
+        });
+
+        let timeout = self.resolve_timeout;
+        let mut client = self.scheduler_admin_client.clone();
+        let resp = tokio::time::timeout(timeout, client.create_tenant(req))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "CreateTenant timed out after {}ms (scheduler admin slow or unreachable)",
+                    timeout.as_millis()
+                )
+            })?;
+
+        match resp {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == tonic::Code::AlreadyExists => Ok(()),
+            Err(status) => Err(anyhow::anyhow!(
+                "CreateTenant RPC: {} ({})",
+                status.message(),
+                status.code()
+            )),
+        }
     }
 
     /// Construct a [`SessionJwt`] for a freshly-spawned protocol task.
@@ -1270,6 +1301,25 @@ impl Handler for ConnectionHandler {
 
         if let Some(matched) = matched {
             self.tenant_name = matched.tenant_name();
+            let is_certificate = matches!(&matched, AuthorizedMatch::Certificate { .. });
+
+            if is_certificate
+                && let Some(tenant_name) = self.tenant_name.clone()
+                && let Err(e) = self.ensure_tenant_exists(&tenant_name).await
+            {
+                warn!(
+                    error = %e,
+                    tenant = %tenant_name,
+                    peer = ?self.peer_addr,
+                    "cert-backed tenant provisioning failed"
+                );
+                metrics::counter!(
+                    "rio_gateway_connections_total",
+                    "result" => "rejected_tenant_provision"
+                )
+                .increment(1);
+                return Ok(Auth::reject());
+            }
 
             // r[impl gw.jwt.dual-mode+2]
             //
@@ -1824,18 +1874,20 @@ mod tests {
     /// `mark_real_connection`).
     #[tokio::test]
     async fn auth_publickey_offered_marks_real_on_reject() -> anyhow::Result<()> {
-        use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+        use rio_test_support::grpc::{spawn_mock_admin, spawn_mock_scheduler, spawn_mock_store};
         use russh::keys::{Algorithm, PrivateKey};
         use russh::server::Server as _;
 
         let (_s, store_addr, _sh) = spawn_mock_store().await?;
         let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
+        let (_a, admin_addr, _ah) = spawn_mock_admin().await?;
         let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+        let admin = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
 
         // Server with ZERO authorized keys — every offer is rejected.
         let mut server =
-            super::super::GatewayServer::new(store, sched, Vec::<AuthorizedKeyEntry>::new());
+            super::super::GatewayServer::new(store, sched, admin, Vec::<AuthorizedKeyEntry>::new());
         let mut handler = server.new_client(None);
 
         assert!(!handler.auth_attempted, "precondition: fresh handler");
@@ -1880,13 +1932,15 @@ mod tests {
 
     #[tokio::test]
     async fn auth_publickey_accepts_user_certificate() -> anyhow::Result<()> {
-        use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+        use rio_test_support::grpc::{spawn_mock_admin, spawn_mock_scheduler, spawn_mock_store};
         use russh::server::Server as _;
 
         let (_s, store_addr, _sh) = spawn_mock_store().await?;
         let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
+        let (admin_state, admin_addr, _ah) = spawn_mock_admin().await?;
         let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+        let admin = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
 
         let ca_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
         let user_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
@@ -1897,7 +1951,7 @@ mod tests {
             principals: Some(vec!["team-infra".to_string()]),
         };
 
-        let mut server = super::super::GatewayServer::new(store, sched, vec![ca_entry]);
+        let mut server = super::super::GatewayServer::new(store, sched, admin, vec![ca_entry]);
         let mut handler = server.new_client(None);
 
         let offered = handler.auth_publickey_offered("nix", &cert_pub).await?;
@@ -1914,18 +1968,23 @@ mod tests {
             Some("team-infra"),
             "certificate principal should become tenant name"
         );
+        let calls = admin_state.create_tenant_calls.read().unwrap();
+        assert_eq!(calls.len(), 1, "cert auth must provision tenant once");
+        assert_eq!(calls[0].tenant_name, "team-infra");
         Ok(())
     }
 
     #[tokio::test]
     async fn auth_publickey_rejects_certificate_wrong_principal() -> anyhow::Result<()> {
-        use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+        use rio_test_support::grpc::{spawn_mock_admin, spawn_mock_scheduler, spawn_mock_store};
         use russh::server::Server as _;
 
         let (_s, store_addr, _sh) = spawn_mock_store().await?;
         let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
+        let (_a, admin_addr, _ah) = spawn_mock_admin().await?;
         let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+        let admin = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
 
         let ca_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
         let user_key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
@@ -1936,7 +1995,7 @@ mod tests {
             principals: Some(vec!["team-infra".to_string()]),
         };
 
-        let mut server = super::super::GatewayServer::new(store, sched, vec![ca_entry]);
+        let mut server = super::super::GatewayServer::new(store, sched, admin, vec![ca_entry]);
         let mut handler = server.new_client(None);
 
         let offered = handler.auth_publickey_offered("nix", &cert_pub).await?;
@@ -1982,15 +2041,17 @@ mod tests {
     /// `test_channel_open_slot_reuse_under_bound` in `ssh_hardening.rs`.
     #[tokio::test]
     async fn forged_or_duplicate_channel_close_does_not_skew_open_channels() -> anyhow::Result<()> {
-        use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+        use rio_test_support::grpc::{spawn_mock_admin, spawn_mock_scheduler, spawn_mock_store};
         use russh::server::Server as _;
 
         let (_s, store_addr, _sh) = spawn_mock_store().await?;
         let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
+        let (_a, admin_addr, _ah) = spawn_mock_admin().await?;
         let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+        let admin = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
         let mut server =
-            super::super::GatewayServer::new(store, sched, Vec::<AuthorizedKeyEntry>::new());
+            super::super::GatewayServer::new(store, sched, admin, Vec::<AuthorizedKeyEntry>::new());
         let mut handler = server.new_client(None);
 
         let real = channel_id(1);
@@ -2055,16 +2116,18 @@ mod tests {
     /// instead of blocking (which would let a wrong implementation pass).
     async fn parked_handle_with_full_queue()
     -> anyhow::Result<(russh::server::Handle, usize, tokio::io::DuplexStream)> {
-        use rio_test_support::grpc::{spawn_mock_scheduler, spawn_mock_store};
+        use rio_test_support::grpc::{spawn_mock_admin, spawn_mock_scheduler, spawn_mock_store};
         use russh::keys::{Algorithm, PrivateKey};
         use russh::server::Server as _;
 
         let (_s, store_addr, _sh) = spawn_mock_store().await?;
         let (_d, sched_addr, _dh) = spawn_mock_scheduler().await?;
+        let (_a, admin_addr, _ah) = spawn_mock_admin().await?;
         let store = rio_proto::client::connect_single(&store_addr.to_string()).await?;
         let sched = rio_proto::client::connect_single(&sched_addr.to_string()).await?;
+        let admin = rio_proto::client::connect_single(&admin_addr.to_string()).await?;
         let mut server =
-            super::super::GatewayServer::new(store, sched, Vec::<AuthorizedKeyEntry>::new());
+            super::super::GatewayServer::new(store, sched, admin, Vec::<AuthorizedKeyEntry>::new());
         let handler = server.new_client(None);
 
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;

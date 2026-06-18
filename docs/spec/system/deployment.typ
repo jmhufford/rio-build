@@ -143,7 +143,9 @@ cargo xtask k8s cli -p k3s -- status
 
 # 2. SSH key with tenant-name comment, or SSH CA cert with tenant
 #    principal. The gateway maps raw-key comments or cert principals
-#    to tenant_name (server-side identity, not the client's key).
+#    to tenant_name (server-side identity, not the client's key). For SSH
+#    CA certs, first valid use auto-creates the tenant row in the scheduler
+#    database, so the CA can issue certs without builder involvement.
 ssh-keygen -t ed25519 -C my-team -f ~/.ssh/rio_key -N ''
 kubectl -n rio-system create secret generic rio-gateway-ssh \
   --from-file=authorized_keys=~/.ssh/rio_key.pub \

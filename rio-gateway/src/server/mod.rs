@@ -25,6 +25,7 @@ use arc_swap::ArcSwap;
 use ed25519_dalek::SigningKey;
 use rio_common::config::JwtConfig;
 use rio_common::signal::Token as CancellationToken;
+use rio_proto::AdminServiceClient;
 use rio_proto::SchedulerServiceClient;
 use rio_proto::StoreServiceClient;
 use russh::keys::PrivateKey;
@@ -171,6 +172,7 @@ const TCP_USER_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct GatewayServer {
     store_client: StoreServiceClient<Channel>,
     scheduler_client: SchedulerServiceClient<Channel>,
+    scheduler_admin_client: AdminServiceClient<Channel>,
     /// Hot-swappable key set. [`spawn_authorized_keys_watcher`] holds
     /// another `Arc` to the same `ArcSwap` and `.store()`s a fresh
     /// `Vec` when the backing file changes; every `ConnectionHandler`
@@ -263,6 +265,7 @@ impl GatewayServer {
     pub fn new<I, T>(
         store_client: StoreServiceClient<Channel>,
         scheduler_client: SchedulerServiceClient<Channel>,
+        scheduler_admin_client: AdminServiceClient<Channel>,
         authorized_keys: I,
     ) -> Self
     where
@@ -278,6 +281,7 @@ impl GatewayServer {
         GatewayServer {
             store_client,
             scheduler_client,
+            scheduler_admin_client,
             authorized_keys: Arc::new(ArcSwap::from_pointee(authorized_keys)),
             jwt_signing_key: None,
             jwt_config: JwtConfig::default(),
@@ -1138,6 +1142,7 @@ impl russh::server::Server for GatewayServer {
             peer_addr,
             store_client: self.store_client.clone(),
             scheduler_client: self.scheduler_client.clone(),
+            scheduler_admin_client: self.scheduler_admin_client.clone(),
             authorized_keys: Arc::clone(&self.authorized_keys),
             jwt_signing_key: self.jwt_signing_key.clone(),
             jwt_config: self.jwt_config.clone(),

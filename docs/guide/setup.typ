@@ -15,7 +15,7 @@
   ssh-ed25519 AAAA... team-infra
   ```
 
-  For raw SSH keys, the comment field (`team-infra` above) is the tenant name. For SSH CA certs, the cert principal is the tenant name. The gateway reads it from the server-side matched entry (NOT from the client's key — SSH auth sends raw key data only) and passes it through to the scheduler, which resolves it to a UUID via the `tenants` table. See #cross-link("/spec/components/gateway.typ")[`gw.auth.tenant-from-key-comment`] and #cross-link("/spec/components/scheduler.typ")[`sched.tenant.resolve`].
+  For raw SSH keys, the comment field (`team-infra` above) is the tenant name. For SSH CA certs, the cert principal is the tenant name and the first valid cert use auto-creates the tenant row. The gateway reads it from the server-side matched entry (NOT from the client's key — SSH auth sends raw key data only) and passes it through to the scheduler, which resolves it to a UUID via the `tenants` table. See #cross-link("/spec/components/gateway.typ")[`gw.auth.tenant-from-key-comment`] and #cross-link("/spec/components/scheduler.typ")[`sched.tenant.resolve`].
 
   *Dual-mode auth* is permanent — operator choice per-deployment:
 
@@ -34,6 +34,8 @@
   the private key as `~/.ssh/rio_key-cert.pub` and add the CA trust anchor to
   `authorized_keys` as `cert-authority,principals="team-infra" ssh-ed25519 ...`.
   OpenSSH will then send the cert automatically when the private key is used.
+  The CA can live separate from the builder; it only needs to sign certs with
+  principals the gateway accepts.
 
 == Client-Side `nix.conf`
 

@@ -18,9 +18,13 @@ cert-authority principals="team-infra,team-platform" ssh-ed25519 BBBB...
 
 Each SSH connection is associated with exactly one tenant. See
 #rref("gw.auth.tenant-from-key-comment") for how the gateway extracts the
-tenant name from the cert principal on the matched user certificate, and
-#rref("sched.tenant.resolve") for how the scheduler resolves the name to a
-UUID.
+tenant name from the cert principal on the matched user certificate, creates
+the tenant row on first use, and #rref("sched.tenant.resolve") for how the
+scheduler resolves the name to a UUID.
+
+That means the CA can distribute certs completely independently of the
+builder. The builder only matters for builds; cert issuance and tenant
+bootstrapping happen at SSH-auth time.
 
 == Signed Tenant Tokens
 
