@@ -881,10 +881,11 @@ impl ConnectionHandler {
 
     /// Ensure cert-backed tenant exists before minting / accepting.
     async fn ensure_tenant_exists(&mut self, tenant_name: &NormalizedName) -> anyhow::Result<()> {
-        let req = tonic::Request::new(CreateTenantRequest {
+        let mut req = tonic::Request::new(CreateTenantRequest {
             tenant_name: tenant_name.to_string(),
             ..Default::default()
         });
+        crate::handler::attach_service_token(&mut req, self.service_signer.as_deref());
 
         let timeout = self.resolve_timeout;
         let mut client = self.scheduler_admin_client.clone();
@@ -1078,6 +1079,46 @@ impl<'a> AuthorizedMatch<'a> {
     }
 }
 
+fn log_offered_key_not_authorized(
+    peer: Option<SocketAddr>,
+    user: &str,
+    key: &PublicKey,
+    entries: &[AuthorizedKeyEntry],
+) {
+    let raw_entries = entries
+        .iter()
+        .filter(|entry| matches!(entry, AuthorizedKeyEntry::PublicKey(_)))
+        .count();
+    let ca_entries = entries.len().saturating_sub(raw_entries);
+    let key_data = key.key_data();
+
+    if let Some(cert) = key_data.certificate() {
+        debug!(
+            peer = ?peer,
+            user,
+            offered_algorithm = %key_data.algorithm(),
+            offered_fingerprint = %key.fingerprint(Default::default()),
+            certificate_key_id = %cert.key_id(),
+            certificate_type = ?cert.cert_type(),
+            certificate_principals = ?cert.valid_principals(),
+            certificate_signing_ca = %cert.signature_key().fingerprint(Default::default()),
+            raw_entries,
+            ca_entries,
+            "offered SSH certificate did not match authorized_keys"
+        );
+    } else {
+        debug!(
+            peer = ?peer,
+            user,
+            offered_algorithm = %key_data.algorithm(),
+            offered_fingerprint = %key.fingerprint(Default::default()),
+            raw_entries,
+            ca_entries,
+            "offered public key not in authorized_keys"
+        );
+    }
+}
+
 fn find_authorized_entry<'a>(
     mut entries: impl Iterator<Item = &'a AuthorizedKeyEntry>,
     key: &'a PublicKey,
@@ -1113,18 +1154,40 @@ fn certificate_matches_authority(
     certificate: &Certificate,
     user: &str,
 ) -> bool {
+    let authority_fingerprint = authority.fingerprint(Default::default());
+    let cert_signing_ca_fingerprint = certificate.signature_key().fingerprint(Default::default());
     if !certificate.cert_type().is_user() {
-        debug!(user, "rejecting non-user SSH certificate");
+        debug!(
+            user,
+            certificate_type = ?certificate.cert_type(),
+            certificate_key_id = %certificate.key_id(),
+            certificate_signing_ca = %cert_signing_ca_fingerprint,
+            authority = %authority_fingerprint,
+            "rejecting non-user SSH certificate"
+        );
         return false;
     }
 
-    if let Err(e) = certificate.validate([&authority.fingerprint(Default::default())]) {
-        debug!(user, error = %e, "certificate validation failed");
+    if let Err(e) = certificate.validate([&authority_fingerprint]) {
+        debug!(
+            user,
+            error = %e,
+            certificate_key_id = %certificate.key_id(),
+            certificate_signing_ca = %cert_signing_ca_fingerprint,
+            authority = %authority_fingerprint,
+            "certificate validation failed"
+        );
         return false;
     }
 
     if let Some(allowed_principals) = principals {
         if allowed_principals.is_empty() {
+            debug!(
+                user,
+                certificate_key_id = %certificate.key_id(),
+                authority = %authority_fingerprint,
+                "cert-authority entry has empty principal allowlist"
+            );
             return false;
         }
         if !certificate.valid_principals().iter().any(|principal| {
@@ -1134,6 +1197,10 @@ fn certificate_matches_authority(
         }) {
             debug!(
                 user,
+                certificate_key_id = %certificate.key_id(),
+                certificate_principals = ?certificate.valid_principals(),
+                allowed_principals = ?allowed_principals,
+                authority = %authority_fingerprint,
                 "certificate principal not allowed by cert-authority entry"
             );
             return false;
@@ -1142,10 +1209,23 @@ fn certificate_matches_authority(
 
     let tenant_identity_resolvable = certificate.valid_principals().len() == 1;
     if !tenant_identity_resolvable {
-        debug!(user, "certificate has no unambiguous tenant identity");
+        debug!(
+            user,
+            certificate_key_id = %certificate.key_id(),
+            certificate_principals = ?certificate.valid_principals(),
+            authority = %authority_fingerprint,
+            "certificate has no unambiguous tenant identity"
+        );
         return false;
     }
 
+    debug!(
+        user,
+        certificate_key_id = %certificate.key_id(),
+        certificate_principals = ?certificate.valid_principals(),
+        authority = %authority_fingerprint,
+        "certificate matched cert-authority entry"
+    );
     true
 }
 
@@ -1273,10 +1353,11 @@ impl Handler for ConnectionHandler {
         // `auth_publickey_offered` → `auth_publickey` path is unaffected.
         self.mark_real_connection();
         self.ensure_permit()?;
-        if find_authorized_entry(self.authorized_keys.load().iter(), key, user).is_some() {
+        let keys = self.authorized_keys.load();
+        if find_authorized_entry(keys.iter(), key, user).is_some() {
             Ok(Auth::Accept)
         } else {
-            debug!(peer = ?self.peer_addr, "offered key not in authorized_keys");
+            log_offered_key_not_authorized(self.peer_addr, user, key, &keys);
             Ok(Auth::reject())
         }
     }

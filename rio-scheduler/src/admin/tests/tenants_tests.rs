@@ -161,6 +161,29 @@ async fn test_create_and_list_tenants() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn create_tenant_accepts_gateway_service_token() -> anyhow::Result<()> {
+    let (svc, signer, _task, _db) = setup_svc_with_service_verifier().await;
+
+    let created = svc
+        .create_tenant(req_with_token(
+            &signer,
+            "rio-gateway",
+            rio_proto::types::CreateTenantRequest {
+                tenant_name: "cert-backed".into(),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner();
+
+    assert_eq!(
+        created.tenant.as_ref().map(|t| t.tenant_name.as_str()),
+        Some("cert-backed")
+    );
+    Ok(())
+}
+
 // r[verify sched.admin.delete-tenant]
 #[tokio::test]
 async fn test_delete_tenant() -> anyhow::Result<()> {

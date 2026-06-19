@@ -87,10 +87,11 @@ pub struct Config {
     /// See `r[gw.rate.per-tenant]`.
     pub rate_limit: Option<crate::RateLimitConfig>,
     /// HMAC key file for minting `x-rio-service-token` on store
-    /// `PutPath`. SAME file as the store's `service_hmac_key_path`
-    /// (separate secret from the assignment-token key). Unset =
-    /// service-token disabled (store runs unsigned dev-mode
-    /// or rejects). Set via `RIO_SERVICE_HMAC_KEY_PATH`.
+    /// `PutPath` and scheduler `AdminService.CreateTenant` for SSH cert
+    /// tenant provisioning. SAME file as scheduler/store
+    /// `service_hmac_key_path` (separate secret from the assignment-token
+    /// key). Unset = service-token disabled (unsigned dev-mode or rejects).
+    /// Set via `RIO_SERVICE_HMAC_KEY_PATH`.
     pub service_hmac_key_path: Option<std::path::PathBuf>,
     /// Global SSH connection cap (`r[gw.conn.cap]`). At cap, new
     /// connects are rejected at the first `auth_*` callback. Bounds

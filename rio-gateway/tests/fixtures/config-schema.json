@@ -90,7 +90,7 @@
         "default": null
       },
       "service_hmac_key_path": {
-        "description": "HMAC key file for minting `x-rio-service-token` on store\n`PutPath`. SAME file as the store's `service_hmac_key_path`\n(separate secret from the assignment-token key). Unset =\nservice-token disabled (store runs unsigned dev-mode\nor rejects). Set via `RIO_SERVICE_HMAC_KEY_PATH`.",
+        "description": "HMAC key file for minting `x-rio-service-token` on store\n`PutPath` and scheduler `AdminService.CreateTenant` for SSH cert\ntenant provisioning. SAME file as scheduler/store\n`service_hmac_key_path` (separate secret from the assignment-token\nkey). Unset = service-token disabled (unsigned dev-mode or rejects).\nSet via `RIO_SERVICE_HMAC_KEY_PATH`.",
         "type": [
           "string",
           "null"

@@ -607,7 +607,7 @@ impl AdminService for AdminServiceImpl {
         request: Request<CreateTenantRequest>,
     ) -> Result<Response<CreateTenantResponse>, Status> {
         rio_proto::interceptor::link_parent(&request);
-        self.ensure_service_caller(request.metadata(), &["rio-cli"])?;
+        self.ensure_service_caller(request.metadata(), &["rio-cli", "rio-gateway"])?;
         self.ensure_leader()?;
         let req = request.into_inner();
         let db = crate::db::SchedulerDb::new(self.pool.clone());
